@@ -329,7 +329,7 @@ class PollingMixin:
                 except Exception as e:
                     # 收尾失败不能盖掉 finally 后面的排队处理。
                     logger.warning(f"[{chat_id}] 后脑收尾时切换半在线失败: {e}", exc_info=True)
-            if not interrupted_now:
+            if not interrupted_now and not interrupted_early:
                 await self._process_pending_messages(chat_id)
 
     async def _process_pending_messages(self, chat_id: str):

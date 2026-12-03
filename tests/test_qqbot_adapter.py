@@ -257,6 +257,80 @@ async def test_shutdown_cancels_workers_aggregator_and_interactions(tmp_path):
     adapter._event_chains['group:g'] = chain
     await adapter.shutdown()
     assert all(task.cancelled() for task in tasks + [chain])
+
+
+@pytest.mark.anyio
+async def test_stop_command_bypasses_online_group_listener_and_aggregator(tmp_path):
+    from adapters.aggregator import MessageAggregator
+
+    adapter = QQBotAdapter({}, workspace_root=tmp_path)
+    adapter.self_id = 'ready-id'
+    adapter._group_presence_for = lambda key: 'online'
+    group_calls = []
+    dispatched = []
+
+    async def group_handler(context):
+        group_calls.append(context)
+        return True
+
+    async def message_handler(context):
+        dispatched.append(context)
+
+    adapter._group_message_handler = group_handler
+    adapter._message_handler = message_handler
+    adapter._aggregator = MessageAggregator(3.0, adapter.on_aggregator_complete)
+
+    event = packet(event='GROUP_AT_MESSAGE_CREATE', content='<@ready-id> /stop', mid='stop-mid')
+    await adapter.handle_event(event)
+
+    assert not group_calls
+    assert not adapter._aggregator._timers
+    assert len(dispatched) == 1
+    assert dispatched[0]['text'] == '/stop'
+    assert dispatched[0]['delivery_context'].source_message_ids == ('stop-mid',)
+
+
+@pytest.mark.anyio
+async def test_stop_command_in_private_chat_bypasses_aggregator(tmp_path):
+    from adapters.aggregator import MessageAggregator
+
+    adapter = QQBotAdapter({}, workspace_root=tmp_path)
+    dispatched = []
+
+    async def message_handler(context):
+        dispatched.append(context)
+
+    adapter._message_handler = message_handler
+    adapter._aggregator = MessageAggregator(3.0, adapter.on_aggregator_complete)
+
+    await adapter.handle_event(packet(event='C2C_MESSAGE_CREATE', user='u1', content='/stop', mid='c2c-stop'))
+
+    assert not adapter._aggregator._timers
+    assert len(dispatched) == 1
+    assert dispatched[0]['text'] == '/stop'
+
+
+@pytest.mark.anyio
+async def test_nested_stop_command_does_not_bypass_normal_pipeline(tmp_path):
+    from adapters.aggregator import MessageAggregator
+
+    adapter = QQBotAdapter({}, workspace_root=tmp_path)
+    dispatched = []
+
+    async def message_handler(context):
+        dispatched.append(context)
+
+    adapter._message_handler = message_handler
+    adapter._aggregator = MessageAggregator(3.0, adapter.on_aggregator_complete)
+
+    event = packet(event='C2C_MESSAGE_CREATE', user='u1', content='/stop', mid='c2c-nested')
+    event['d']['msg_elements'] = [{'author': {'username': 'A'}, 'content': 'quoted'}]
+    await adapter.handle_event(event)
+
+    assert not dispatched
+    assert adapter._aggregator._timers
+    for task in list(adapter._aggregator._timers.values()):
+        task.cancel()
     assert not adapter.is_running
     assert not adapter._event_chains and not adapter._event_tasks
 

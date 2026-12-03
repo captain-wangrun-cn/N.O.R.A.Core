@@ -29,6 +29,11 @@ def _scene_log_id(chat_id: str) -> str:
     return hashlib.sha256(chat_id.encode()).hexdigest()[:12] if chat_id else "missing"
 
 
+def _strip_leading_at_markers(text: str) -> str:
+    import re
+    return re.sub(r"^(?:\[at:[^\]]+\]\s*)+", "", str(text or "").strip())
+
+
 class QQBotAdapter(BaseAdapter):
     """QQ 官方 API v2 adapter；全群接收仍遵守 Core 的在线状态。
 
@@ -136,6 +141,12 @@ class QQBotAdapter(BaseAdapter):
             packet = await self._event_queue.get()
             self._event_queue.task_done()
             self._dispatch_event(packet)
+
+    @staticmethod
+    def _is_stop_command_text(text: str) -> bool:
+        import re
+        cleaned = _strip_leading_at_markers(text)
+        return bool(re.match(r"^/stop(?:\s|$)", cleaned))
 
     @staticmethod
     def _chain_key_for(packet: dict[str, Any]) -> str:
@@ -254,6 +265,10 @@ class QQBotAdapter(BaseAdapter):
             logger.info("[qqbot] message ignored: event=%s scene=%s:%s reason=empty_text", event_type, chat_type, _scene_log_id(chat_id))
             return
         self.current_chat_id = chat_id
+        if not context.get("qqbot_has_nested_elements") and self._is_stop_command_text(context["text"]):
+            logger.info("[qqbot] message routed: scene=%s:%s target=stop_command", chat_type, _scene_log_id(chat_id))
+            await self.on_aggregator_complete(context)
+            return
         if chat_type == "group" and callable(self._group_message_handler):
             if await self._group_message_handler(context):
                 logger.info("[qqbot] message routed: scene=group:%s target=group_listener", _scene_log_id(chat_id))

@@ -837,7 +837,12 @@ class MessageHandlerMixin:
             return
 
         if re.search(r"(?m)^\s*/stop\b", stripped):
-            await self._cmd_stop(chat_id, chat_type, user_id)
+            await self._cmd_stop(
+                chat_id,
+                chat_type,
+                user_id,
+                delivery_context=context.get("delivery_context"),
+            )
             return
 
         if re.search(r"(?m)^\s*/regenerate_proactive\b", stripped):
@@ -2159,41 +2164,76 @@ class MessageHandlerMixin:
             logger.error(f"[{chat_id}] 清空历史记录时出错: {e}")
             await self._send_platform_message(chat_id, "❌ 清空历史记录时发生错误。")
 
-    async def _cmd_stop(self, chat_id: str, chat_type: str = "private", user_id: str = ""):
+    async def _cmd_stop(
+        self,
+        chat_id: str,
+        chat_type: str = "private",
+        user_id: str = "",
+        *,
+        delivery_context: Any = None,
+    ):
         identity = self._identity_for_runtime_key(chat_id)
         platform = identity.platform
         storage_id = identity.storage_id
         memory_scope_id = identity.memory_scope_id
         place_scope_id = identity.place_scope_id
+        send_kwargs: Dict[str, Any] = (
+            {"delivery_context": delivery_context} if delivery_context is not None else {}
+        )
         try:
             busy_runtime = self.get_busy_backend_runtime(memory_scope_id) or chat_id
-            if busy_runtime in self.generation_tasks:
-                self.generation_tasks[busy_runtime].cancel()
-                await asyncio.sleep(0.1)
-            busy_session = self.sessions.setdefault(
-                busy_runtime, {"history": [], "interrupted_thought": "", "pending_text": ""}
+            # 先置位打断标记并清空队列，再 cancel 任务：
+            # _generate_response 捕获 CancelledError 后不会重抛，若先 cancel + sleep，
+            # _run_polling_loop / finally 会在等待期间读到 _was_interrupted()==False，
+            # 从而继续进入前脑审查/下一轮后脑，或把队列里的下一个任务拉起来。
+            target_runtimes = list(
+                dict.fromkeys(
+                    [busy_runtime, chat_id] + list(self._runtime_keys_for_scope(memory_scope_id))
+                )
             )
-            busy_session["_interrupted_by_frontend"] = True
-            self.sessions.pop(chat_id, None)
+            for rkey in target_runtimes:
+                sess = self.sessions.setdefault(
+                    rkey, {"history": [], "interrupted_thought": "", "pending_text": ""}
+                )
+                sess["_interrupted_by_frontend"] = True
             queue = self._get_scope_queue_for_runtime(chat_id)
             if queue:
                 await queue.clear()
-            status = self.worker_status.get(busy_runtime)
-            if status:
-                status.finish()
-            self._cancel_followup_timer(chat_id)
-            # 生图是旁路任务，不在 generation_tasks 里，得单独取消，
-            # 否则 /stop 之后图还会自己冒出来。
-            if hasattr(self, "cancel_appearance_image_task"):
-                self.cancel_appearance_image_task(chat_id)
-            # 语音同理：旁路任务单独取消。
-            if hasattr(self, "cancel_voice_task"):
-                self.cancel_voice_task(chat_id)
-            # 标记被前端打断，避免 finally 再次调度排队任务
-            session = self.sessions.setdefault(chat_id, {"history": [], "interrupted_thought": "", "pending_text": ""})
-            session["_interrupted_by_frontend"] = True
+            tasks_to_cancel = []
+            for rkey in target_runtimes:
+                task = self.generation_tasks.get(rkey)
+                if task and not task.done():
+                    task.cancel()
+                    tasks_to_cancel.append((rkey, task))
+            for rkey, task in tasks_to_cancel:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+                if self.generation_tasks.get(rkey) is task:
+                    self.generation_tasks.pop(rkey, None)
+            for rkey in target_runtimes:
+                status = self.worker_status.get(rkey)
+                if status:
+                    status.finish()
+                self._cancel_followup_timer(rkey)
+                # 生图是旁路任务，不在 generation_tasks 里，得单独取消，
+                # 否则 /stop 之后图还会自己冒出来。
+                if hasattr(self, "cancel_appearance_image_task"):
+                    self.cancel_appearance_image_task(rkey)
+                # 语音同理：旁路任务单独取消。
+                if hasattr(self, "cancel_voice_task"):
+                    self.cancel_voice_task(rkey)
+            # 清理会话状态并保留打断标记，避免仍在收尾的 finally 再次调度排队任务
+            for rkey in (busy_runtime, chat_id):
+                self.sessions[rkey] = {
+                    "history": [],
+                    "interrupted_thought": "",
+                    "pending_text": "",
+                    "_interrupted_by_frontend": True,
+                }
             reply = "✅ 已停止当前所有任务。"
-            await self._send_platform_message(chat_id, reply)
+            await self._send_platform_message(chat_id, reply, **send_kwargs)
             self.message_history.add_message(
                 platform=platform,
                 chat_id=storage_id,
@@ -2206,7 +2246,7 @@ class MessageHandlerMixin:
             logger.info(f"[{chat_id}] 已通过 /stop 命令停止所有任务。")
         except Exception as e:
             logger.error(f"[{chat_id}] 停止任务时出错: {e}")
-            await self._send_platform_message(chat_id, "❌ 停止任务时发生错误。")
+            await self._send_platform_message(chat_id, "❌ 停止任务时发生错误。", **send_kwargs)
 
     async def _cmd_regenerate_proactive(self, chat_id: str, text: str):
         if not self.scheduler:
