@@ -67,6 +67,32 @@ python cli.py history clear-data --keep-costs                         # 清空�
 - **QQ 官方机器人**：`adapters/qqbot/config.json`
 - **OneBot v11**：`adapters/onebotv11/config.json`
 
+### Telegram 自建 Bot API Server（可选，解除媒体大小限制）
+
+云端 Bot API 硬性限制：机器人接收 `getFile` 上限 20MB、发送视频/文档上限 50MB，不可调。自建 `telegram-bot-api --local` 可把收发上限都提到约 2000MB。在 `adapters/telegram/config.json` 中增加：
+
+```json
+{
+  "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
+  "local_bot_api": {
+    "enabled": true,
+    "api_id": "1234567",
+    "api_hash": "your_api_hash",
+    "port": 8081
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 是否启用。省略时填了 `api_id`+`api_hash` 即默认启用。 |
+| `api_id` / `api_hash` | 在 https://my.telegram.org → API development tools 申请。 |
+| `port` | 本地服务端口，默认 `8081`；端口被占用会复用现有进程。 |
+| `dir` | 可选，服务数据目录；留空用 telegram-bot-api 默认目录。 |
+| `local_bot_api_binary` | 可选，`telegram-bot-api` 不在 PATH 时填绝对路径。 |
+
+前提：本机已安装 `telegram-bot-api`（`telegram-bot-api --version` 能跑）。adapter 启动时自动拉起/复用本地服务，关闭时只停自己拉起的进程。未填凭据、二进制缺失或拉起失败时**自动回退云端 Bot API**，不影响正常运行。也支持顶层扁平写法 `"api_id"` / `"api_hash"`。
+
 ### 启动平台适配器
 
 `main.py` 的 `--adapter` 参数支持多种启动方式：

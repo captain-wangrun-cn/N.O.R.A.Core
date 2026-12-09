@@ -33,6 +33,16 @@ network:
 #   - adapters/telegram/config.json -> bot_token
 #   - adapters/onebotv11/config.json -> websocket_url / access_token / enable_napcat_api
 #   - adapters/qqbot/config.json -> app_id / app_secret（QQ 官方机器人）
+#
+# Telegram 可选：自建 Bot API Server（--local），把媒体收发上限从 20MB/50MB 提到约 2000MB。
+# 在 adapters/telegram/config.json 增加（api_id/api_hash 在 https://my.telegram.org 申请）：
+#   "local_bot_api": {
+#     "enabled": true,
+#     "api_id": "1234567",
+#     "api_hash": "your_api_hash",
+#     "port": 8081
+#   }
+# 不填或服务拉起失败时自动回退云端 Bot API，行为与未启用一致。详见 docs/CLI_USAGE.md。
 
 # 主人识别（跨平台接力）
 # Nora 是同一个连续的人；owner 用来认出"哪个账号是主人"。
