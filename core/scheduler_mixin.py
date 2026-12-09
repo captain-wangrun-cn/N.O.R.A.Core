@@ -44,8 +44,8 @@ import config
 logger = logging.getLogger(__name__)
 
 
-def _load_yesterday_daily_summary() -> str:
-    """仅读取昨天的每日总结。"""
+def _load_daily_summary_file(day: date, max_chars: int = 6000) -> str:
+    """读取指定日期的每日总结；剥掉标题行，超长截断。"""
     try:
         ws = get_workspace_manager()
         summary_dir = Path(ws.data_dir) / "memory"
@@ -53,11 +53,7 @@ def _load_yesterday_daily_summary() -> str:
         logger.warning(f"读取每日总结目录失败: {e}")
         return ""
 
-    if not summary_dir.exists():
-        return ""
-
-    target_date = datetime.now().date() - timedelta(days=1)
-    summary_path = summary_dir / f"{target_date.isoformat()}.md"
+    summary_path = summary_dir / f"{day.isoformat()}.md"
     if not summary_path.exists():
         return ""
 
@@ -74,7 +70,30 @@ def _load_yesterday_daily_summary() -> str:
     if not normalized:
         return ""
 
-    return f"## {target_date.isoformat()}\n{normalized}"
+    if len(normalized) > max_chars:
+        normalized = normalized[:max_chars] + "\n...（总结过长已截断）"
+    return normalized
+
+
+def _load_recent_daily_summaries(days: int = 3) -> str:
+    """读取最近 N 天的每日总结（旧→新；不含今天，今天还没生成）。"""
+    sections = []
+    today = datetime.now().date()
+    for offset in range(days, 0, -1):
+        day = today - timedelta(days=offset)
+        content = _load_daily_summary_file(day)
+        if content:
+            sections.append(f"## {day.isoformat()}\n{content}")
+    return "\n\n".join(sections)
+
+
+def _load_yesterday_daily_summary() -> str:
+    """仅读取昨天的每日总结。"""
+    target_date = datetime.now().date() - timedelta(days=1)
+    content = _load_daily_summary_file(target_date)
+    if not content:
+        return ""
+    return f"## {target_date.isoformat()}\n{content}"
 
 
 class SchedulerMixin:
@@ -84,12 +103,13 @@ class SchedulerMixin:
     # 每日总结
     # ------------------------------------------------------------------
 
-    async def _generate_daily_summary(self, target_date: date):
+    async def _generate_daily_summary(self, target_date: date) -> bool:
         """
         生成指定日期的对话每日总结，写入 workspace/data/memory/yyyy-mm-dd.md。
 
         - 如果文件已存在，会把旧内容带入提示，生成融合后的新摘要。
         - 若无新的对话消息且已有文件，跳过改写。
+        - 返回是否产出了（可用的）总结文件，供调用方决定要不要继续做后脑审查。
         """
 
         # 1) 准备时区与时间范围
@@ -114,7 +134,7 @@ class SchedulerMixin:
 
         if not target_key:
             logger.warning("每日总结跳过：default_chat_id 未设置，尚无会话")
-            return
+            return False
 
         identity = self._identity_for_runtime_key(target_key)
         platform = identity.platform
@@ -146,7 +166,7 @@ class SchedulerMixin:
 
         if not msgs and existing_content:
             logger.info(f"每日总结：无新消息，保留已有文件 {summary_path.name}")
-            return
+            return True
 
         # 5) 构造对话文本
         convo_lines = []
@@ -172,7 +192,7 @@ class SchedulerMixin:
 
         if llm_client is None:
             logger.warning("每日总结跳过：未找到可用的 LLM 客户端")
-            return
+            return False
 
         # 7) 生成总结
         # 统一规范与压缩/归档共用同一份 macro（brain/templates/summary_style.jinja），
@@ -227,6 +247,131 @@ class SchedulerMixin:
             logger.info(f"每日总结已写入: {summary_path}")
         except Exception as e:
             logger.error(f"每日总结写入失败: {e}")
+            return False
+        # 融合失败回退策略时 summary_text 只是原始要点，后脑审查照常进行
+        return bool(str(summary_text or "").strip())
+
+    # ------------------------------------------------------------------
+    # 每日总结后的后脑待办审查
+    # ------------------------------------------------------------------
+
+    async def _review_daily_backend_needs(self, target_date: date):
+        """总结完成后询问 AI：是否有些事该记下来/该去做。
+
+        用一个无人设的 JSON 判定轮从当日总结里挑出「值得让后脑静默处理」的事项
+        （记录吐槽、整理记忆、修改文件、设闹钟等），有事项就走一遍后脑执行轮，
+        结果标记为内部产出记录归档，不向用户发任何可见消息。
+        """
+        scheduler = getattr(self, "scheduler", None)
+        target_key = getattr(scheduler, "default_chat_id", "") if scheduler else ""
+        sessions = getattr(self, "sessions", {}) or {}
+        if not target_key and sessions:
+            target_key = next(iter(sessions.keys()), "")
+        if not target_key:
+            return
+
+        summary_text = _load_daily_summary_file(target_date, max_chars=5000)
+        if not summary_text:
+            logger.info("每日后脑审查跳过：总结为空")
+            return
+
+        identity = self._identity_for_runtime_key(target_key)
+
+        memory_content = _read_file_safe(_resolve_memory_file("MEMORY.md"), max_chars=1500)
+        user_prompt = render_template(
+            "daily_backend_review.jinja",
+            "user",
+            date=target_date.isoformat(),
+            summary_text=summary_text,
+            memory_content=memory_content,
+        )
+
+        response = ""
+        try:
+            stream = self._chat_stream_wrapper(
+                self.fast_llm,
+                target_key,
+                system_prompt=render_template("daily_backend_review.jinja", "system"),
+                user_prompt=user_prompt,
+                history=[],
+                tools=[],
+            )
+            async for chunk in stream:
+                if isinstance(chunk, dict) and chunk.get("type") == "text":
+                    response += chunk["content"]
+                elif isinstance(chunk, str):
+                    response += chunk
+        except Exception as e:
+            logger.error(f"每日后脑审查判定失败: {e}", exc_info=True)
+            return
+
+        items = self._parse_daily_backend_items(response)
+        if not items:
+            logger.info("每日后脑审查：没有需要后脑处理的事项")
+            return
+
+        logger.info(f"每日后脑审查：识别到 {len(items)} 项待后脑处理的事项")
+        instruction = (
+            f"每日总结（{target_date.isoformat()}）完成后的事后整理任务（用户不可见，静默执行）。"
+            "以下事项由你根据当日总结自主判定需要处理，请逐项用工具完成；"
+            "最终回复只写一句简短的内部工作记录，不需要用户向的寒暄：\n"
+            + "\n".join(f"- {item}" for item in items)
+        )
+        instruction += f"\n\n当日总结原文（供参考）：\n{summary_text}"
+
+        from adapters.delivery import DeliveryContext
+        context = {
+            "platform": identity.platform,
+            "chat_id": identity.platform_chat_id,
+            "chat_type": identity.chat_type,
+            "user_id": identity.actor_user_id,
+            "user_name": "User",
+            "text": instruction,
+            "no_reply": True,
+            "session_trigger_type": "daily_review",
+            "_front_brain_handled": True,
+            "delivery_context": DeliveryContext.proactive(
+                identity.platform, identity.platform_chat_id, identity.chat_type
+            ),
+        }
+
+        busy_runtime = self.get_busy_backend_runtime(identity.memory_scope_id)
+        queue = self._get_scope_queue_for_runtime(identity.runtime_key)
+        if busy_runtime or (queue and queue.size() > 0):
+            queue = self._get_scope_queue_for_runtime(identity.runtime_key, create=True)
+            await queue.enqueue({"context": context, "text": instruction})
+            logger.info(f"[{identity.runtime_key}] 每日后脑整理任务已加入共享队列 (队列长度 {queue.size()})")
+        else:
+            task = asyncio.create_task(self._run_polling_loop(context))
+            self.generation_tasks[identity.runtime_key] = task
+
+    @staticmethod
+    def _parse_daily_backend_items(raw: str) -> List[str]:
+        text = str(raw or "").strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1]
+            if text.endswith("```"):
+                text = text[:-3]
+            text = text.strip()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning(f"每日后脑审查 JSON 解析失败: {raw[:200]}")
+            return []
+        if isinstance(data, dict):
+            data = data.get("items", [])
+        if not isinstance(data, list):
+            return []
+        items: List[str] = []
+        for entry in data:
+            if isinstance(entry, dict):
+                action = str(entry.get("action") or "").strip()
+                why = str(entry.get("why") or "").strip()
+                if action:
+                    items.append(f"{action}（{why}）" if why else action)
+            elif isinstance(entry, str) and entry.strip():
+                items.append(entry.strip())
+        return items[:8]
 
     # ------------------------------------------------------------------
     # Scheduler 启停
@@ -942,6 +1087,7 @@ class SchedulerMixin:
         user_content = _read_file_safe(WORKSPACE_USER_FILE, max_chars=2000)
         memory_file = _resolve_memory_file("MEMORY.md")
         memory_content = _read_file_safe(memory_file, max_chars=2000)
+        recent_summaries = _load_recent_daily_summaries(days=3)
 
         system_prompt = render_template(
             "schedule.jinja", "daily_plan_system",
@@ -954,6 +1100,7 @@ class SchedulerMixin:
             soul_content=soul_content,
             user_content=user_content,
             memory_content=memory_content,
+            recent_summaries=recent_summaries,
         )
 
         try:
@@ -1181,18 +1328,30 @@ class SchedulerMixin:
         tz_str = config.get_message_history_config().get("timezone", "Asia/Shanghai")
         now = datetime.now(ZoneInfo(tz_str))
         current_time = now.strftime('%H:%M')
-        recent_daily_summaries = _load_yesterday_daily_summary()
+        recent_daily_summaries = _load_recent_daily_summaries(days=3)
 
-        # 触发前提取完整对话线索，确保 trigger 消息基于完整上下文继续生成
+        # 触发前提取最近一个消息段，确保 trigger 消息接着最近的对话往下聊，
+        # 又不把整段压缩上下文（可能跨很多天）全塞进去。没有已封闭段落时退回当前开放段。
         recent_hint = ""
         try:
-            db_context = self.message_history.get_context_messages(
-                platform, storage_id,
-                memory_scope_id=identity.memory_scope_id, current_place_scope_id=identity.place_scope_id,
+            msgs = []
+            sessions = self.message_history.get_recent_sessions(
+                platform, storage_id, limit=1,
+                memory_scope_id=identity.memory_scope_id,
             )
-            recent_msgs = db_context if db_context else []
+            if sessions:
+                msgs = self.message_history.get_session_messages(
+                    sessions[0].get("platform") or platform,
+                    sessions[0].get("chat_id") or storage_id,
+                    int(sessions[0]["id"]),
+                ) or []
+            if not msgs:
+                msgs = self.message_history.get_current_segment_messages(
+                    platform, storage_id,
+                    memory_scope_id=identity.memory_scope_id,
+                ) or []
             hint_lines = []
-            for m in recent_msgs:
+            for m in msgs:
                 role = m.get("role")
                 if role not in ("user", "assistant"):
                     continue
@@ -1202,8 +1361,11 @@ class SchedulerMixin:
                 speaker = "用户" if role == "user" else "AI"
                 hint_lines.append(f"{speaker}: {content}")
             recent_hint = "\n".join(hint_lines)
+            if len(recent_hint) > 4000:
+                # 保留段尾（离现在最近的部分）
+                recent_hint = "…（更早的略）\n" + recent_hint[-4000:]
         except Exception as e:
-            logger.warning(f"[{chat_id}] 构建 trigger 完整对话上下文失败: {e}")
+            logger.warning(f"[{chat_id}] 构建 trigger 最近消息段失败: {e}")
 
         # 构造前脑上下文与元数据
         proactive_meta = {

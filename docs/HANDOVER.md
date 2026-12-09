@@ -1,3 +1,29 @@
+## Telegram 视频 50MB 限制处理（2026-12-09）
+
+`send_video` 直传 Bot API，视频超过 50MB 即 `telegram.error.BadRequest: File is too big`；图片早有 `_send_photo_smart`，视频没有对应处理。新增 `_send_video_smart`（`adapters/telegram/sender.py`）：
+
+- ≤50MB 直接发；超限先走 `_compress_video_file`（复用 `brain.multimodal._compress_video` 的 ffmpeg 管线，CRF 28→34 两档压到 45MB 内）；
+- 压缩成功发 `(已压缩)` 版并清理临时文件；压缩失败但原文件仍在文档上限内 → 降级 `send_document`；两样都超才抛错（走既有"无法发送文件"提示）。
+- URL 视频同受限制：`_download_url_to_temp` 先下载走本地智能路径，下载失败才回退直发 URL。
+- 常量化 `TG_VIDEO_MAX_SIZE` / `TG_VIDEO_COMPRESS_TARGET`。
+
+验证：`tests/test_telegram_video_send.py` 7 项 + 既有 Telegram adapter 模块测试通过；全量 **1166 passed / 13 failed / 1 skipped**，失败集与基线逐条一致。需真实大视频联调确认 ffmpeg 耗时与压缩画质。
+
+---
+
+## 每日总结后的后脑整理询问 + 主动消息上下文（2026-12-09）
+
+凌晨流程改造为：00:00 生成上一日总结 → 总结**有产出**时用一个无人设 JSON 判定轮（`daily_backend_review.jinja`，fast 模型）从当日总结里挑出「值得后脑静默处理」的事项（记录吐槽/偏好变化、整理记忆、写日程/闹钟等，≤8 条，宁缺毋滥）→ 有条目时以 `no_reply` 内部轮交给后脑逐项执行，结果走内部归档、不向用户发可见消息；00:05 再生成主动消息计划，避免与后脑整理撞车。
+
+- `_generate_daily_summary` 改为返回 bool（无消息/失败/写盘失败→False，此时跳过后脑审查）；`scheduler._on_daily_summary_trigger` 仅在该值为真时调用新回调 `daily_backend_review_callback`，审查异常只记日志。
+- 后脑轮与主动消息后脑共用同一忙碌/队列判定：忙就入共享队列、否则起 `_run_polling_loop`；任务失败不影响后续计划生成。
+
+主动消息上下文补强：`_send_proactive_message` 的 `recent_hint` 由「全量压缩上下文」改为**最近一个已封闭消息段**（`get_recent_sessions`+`get_session_messages`，无封闭段退回当前开放段，超 4000 字保留段尾）；`recent_daily_summaries` 由仅昨日扩展为最近 3 天（`_load_recent_daily_summaries`，旧→新）。计划生成 prompt 同样注入近 3 天总结。注入块文案「昨天的每日记忆总结」改为「最近几天的每日记忆总结」。
+
+验证：新增 `tests/test_daily_backend_review.py` 10 项（审查派发/空列表不启动/解析容错/总结时间窗口顺序/总结触发门控/回调接线/计划 cron 时间/上下文来源源码断言）通过；全量 **1159 passed / 13 failed / 1 skipped**，失败集与基线逐条一致。未部署、未真实联调。
+
+---
+
 ## 全局预设系统（2026-11-17）
 
 按外部预设方案完成四阶段：工作区空 `presets/`、不可变预设数据与严格 YAML 校验、`.active` 全局持久化（优先于 `preset.active`）、`.reload` 跨进程显式重载、Head 置顶、Depth user 轮计数与 `request_tail` 真末尾注入、逐请求 temperature/top_p、Core/Telegram/QQ/CLI 命令。框架**不内置预设、不新增拒绝自动重发、不写入历史**。

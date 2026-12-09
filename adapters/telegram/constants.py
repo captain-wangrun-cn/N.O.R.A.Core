@@ -4,8 +4,10 @@ import re
 
 # Telegram limits
 TG_PHOTO_MAX_SIZE = 10 * 1024 * 1024       # 10MB for photos
+TG_VIDEO_MAX_SIZE = 50 * 1024 * 1024       # 50MB for videos (Bot API upload limit)
 TG_DOCUMENT_MAX_SIZE = 50 * 1024 * 1024     # 50MB for documents
 COMPRESS_TARGET_SIZE = 9 * 1024 * 1024       # Compress target: 9MB (safety margin)
+TG_VIDEO_COMPRESS_TARGET = 45 * 1024 * 1024  # 视频压缩目标：45MB（留出 multipart 开销余量）
 TG_MSG_MAX_LENGTH = 4096                     # Telegram message text limit
 HISTORICAL_REPLY_IMAGE_DIRECT_MARKER = "[NORA_HISTORICAL_REPLY_IMAGE_DIRECT]"
 

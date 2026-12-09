@@ -95,9 +95,9 @@ fast_llm 分析上下文 → 判断用户为什么停下来
 
 ### 3.2 每日计划生成
 
-凌晨 00:00 由 CronTrigger 触发，调用 `_generate_daily_plan_via_llm()`：
+00:05（总结 + 后脑整理之后）由 CronTrigger 触发，调用 `_generate_daily_plan_via_llm()`：
 - Prompt 模板: `brain/templates/schedule.jinja` (block: `daily_plan_system`, `daily_plan_user`)
-- 输入: SCHEDULE.md + SOUL.md + USER.md + MEMORY.md + 当前日期
+- 输入: SCHEDULE.md + SOUL.md + USER.md + MEMORY.md + 近 3 天每日总结 + 当前日期
 - 输出: JSON 数组 `[{"time": "HH:MM", "message_kind": "explicit|autonomous", "reason": "..."}, ...]`
 - `message_kind` 必填：
   - `explicit`：用户明确要求的固定提醒/固定督促
@@ -115,6 +115,19 @@ fast_llm 分析上下文 → 判断用户为什么停下来
 | `explicit` | 用户明确要求在某个时间提醒、督促、通知 | ❌ 不受 `proactive_message_probability` 控制 |
 | `autonomous` | Nora 自主生成的问候、关心、延续话题 | ✅ 受 `proactive_message_probability` 控制 |
 | `alarm` | 工具设置的闹钟/倒计时 | ❌ 不受概率控制 |
+
+### 3.2.2 每日总结与总结后的后脑整理
+
+00:00 触发 `_generate_daily_summary`（`daily_summary_callback`），产出上一日 `data/memory/YYYY-MM-DD.md`。
+返回 False（无消息可用、生成失败、写盘失败）时直接收尾；成功则调用 `daily_backend_review_callback`
+（`_review_daily_backend_needs`）：
+
+- 无人设 JSON 判定轮（`brain/templates/daily_backend_review.jinja`，fast 模型）从当日总结里挑
+  「值得后脑静默处理」的事项：记录吐槽/偏好变化、整理记忆、写日程/闹钟、修正过期记忆。
+  日常寒暄和已被总结覆盖的闲聊不算。最多 8 条，没有就返回 `[]`。
+- 有条目时拼成任务指示，以 `no_reply=True` 内部轮交给后脑执行（忙则入共享队列），
+  最终工作记录走内部归档，**不向用户发任何可见消息**。
+- 审查或后脑失败都只记日志，不影响 00:05 的计划生成。
 
 ### 3.3 动态闹钟 (Alarm Tools)
 
@@ -158,6 +171,8 @@ AI 可通过内置工具实时设置闹钟:
 | `followup_message_user` | 追话内容生成 — user prompt |
 | `wrapup_message_system` | 结束对话消息 — system prompt |
 | `wrapup_message_user` | 结束对话消息 — user prompt |
+
+`brain/templates/daily_backend_review.jinja`（`system` / `user`）是独立模板，不属于 `schedule.jinja`。
 
 此外，回复风格偏好由 `brain/templates/user_preferences.jinja` 单独注入，不放在调度模板中硬编码。
 
@@ -203,7 +218,7 @@ AI 可通过内置工具实时设置闹钟:
 - `__init__`: 初始化 `ProactiveScheduler`，注入 LLM 回调
 - `handle_new_message`: 用户发消息时设置 `ONLINE`
 - `_generate_response`: 开始时 `busy=True`，结束时 `idle`
-- `_send_proactive_message`: 主动消息生成时会注入最近会话上下文（MessageHistory + session history 兜底）；发送成功后同时写入数据库与 in-memory `session["history"]`
+- `_send_proactive_message`: 主动消息生成时注入**最近一个消息段**（`get_recent_sessions` + `get_session_messages`，无封闭段退当前开放段，超长保段尾）作 `recent_hint`，并附最近 3 天每日总结；发送成功后同时写入数据库与 in-memory `session["history"]`
 - `start_scheduler()`: adapter ready 后启动后台循环
 
 ### 4.2 ToolManager (`brain/tools.py`)

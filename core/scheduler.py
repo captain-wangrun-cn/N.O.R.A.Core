@@ -16,7 +16,9 @@ core/scheduler.py — N.O.R.A. 主动消息调度系统 (Proactive Scheduler)
 功能:
 1. 全局系统忙碌状态管理 (AIPresence): ONLINE / SEMI_ONLINE（系统级，不表示私聊在线）
 2. 私聊在线状态管理 (PrivatePresenceStore): 按 memory_scope_id 独立存储
-3. 每天凌晨 00:00 (CronTrigger) 根据 SCHEDULE.md + 身份文件生成今日主动消息触发计划
+3. 每天凌晨 00:00 (CronTrigger) 生成上一日总结；总结成功后询问 AI 是否要把
+   「值得记录/处理的事项」交给后脑静默执行；随后（00:05）根据 SCHEDULE.md +
+   身份文件 + 近期总结生成今日主动消息触发计划
 4. 每个触发点使用 DateTrigger 精准调度，到时直接回调
 5. 动态闹钟: 允许 AI 实时添加定时/倒计时闹钟 (DateTrigger)，持久化到本地缓存
 6. 主动消息在目标用户私聊在线或系统忙碌时被跳过
@@ -270,7 +272,7 @@ class ProactiveScheduler:
     """
 
     DAILY_PLAN_HOUR = 0
-    DAILY_PLAN_MINUTE = 0
+    DAILY_PLAN_MINUTE = 5  # 总结(00:00) + 后脑待办审查之后再生成计划
 
     def __init__(
         self,
@@ -278,7 +280,8 @@ class ProactiveScheduler:
         timezone_str: str = "Asia/Shanghai",
         generate_plan_callback: Optional[Callable[..., Awaitable[List[Dict[str, str]]]]] = None,
         send_proactive_callback: Optional[Callable[..., Awaitable[None]]] = None,
-    daily_summary_callback: Optional[Callable[[date], Awaitable[None]]] = None,
+    daily_summary_callback: Optional[Callable[[date], Awaitable[bool]]] = None,
+    daily_backend_review_callback: Optional[Callable[[date], Awaitable[Any]]] = None,
     resolve_delivery_callback: Optional[Callable[[str], str]] = None,
     private_presence_store: Any = None,
     identity_resolver: Optional[Callable[[str], Any]] = None,
@@ -293,6 +296,8 @@ class ProactiveScheduler:
         self._generate_plan_callback = generate_plan_callback
         self._send_proactive_callback = send_proactive_callback
         self._daily_summary_callback = daily_summary_callback
+        # 总结成功后询问后脑是否有该记录/处理的事项（静默执行，不发用户可见消息）
+        self._daily_backend_review_callback = daily_backend_review_callback
         # 投递目标解析：proactive 默认发到最近活跃私聊端，不可用回退传入 fallback。
         # 注入 None 时退化为恒等（直接用 fallback），保持可独立测试。
         self._resolve_delivery_callback = resolve_delivery_callback
@@ -640,18 +645,29 @@ class ProactiveScheduler:
     # ----------------------------------------------------------------
 
     async def _on_daily_summary_trigger(self):
-        """CronTrigger 回调：凌晨生成上一日对话总结文件。"""
+        """CronTrigger 回调：凌晨生成上一日对话总结文件，随后询问后脑是否有待办。"""
         if not self._daily_summary_callback:
             logger.debug("未设置 daily_summary_callback，跳过每日总结")
             return
 
         now = datetime.now(self.tz)
         target_date = now.date() - timedelta(days=1)
+        ok = False
         try:
-            await self._daily_summary_callback(target_date)
-            logger.info(f"每日总结完成: {target_date.isoformat()}")
+            result = await self._daily_summary_callback(target_date)
+            # 回调返回 False 表示本次没有可用产出（无消息/失败），别再让后脑基于残缺总结空转
+            ok = result is not False
+            logger.info(f"每日总结完成: {target_date.isoformat()} (ok={ok})")
         except Exception as e:
             logger.error(f"每日总结失败: {e}", exc_info=True)
+
+        if not ok or not self._daily_backend_review_callback:
+            return
+
+        try:
+            await self._daily_backend_review_callback(target_date)
+        except Exception as e:
+            logger.error(f"每日后脑待办审查失败: {e}", exc_info=True)
 
     # ----------------------------------------------------------------
     # APScheduler 回调

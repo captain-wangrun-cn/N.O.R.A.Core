@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import tempfile
 from typing import List, Optional
 
 from telegram.constants import ChatAction
@@ -18,6 +19,8 @@ from .constants import (
     TG_DOCUMENT_MAX_SIZE,
     TG_MSG_MAX_LENGTH,
     TG_PHOTO_MAX_SIZE,
+    TG_VIDEO_COMPRESS_TARGET,
+    TG_VIDEO_MAX_SIZE,
 )
 from .formatting import _markdown_to_html, _split_long_text
 from .message import telegram_display_name
@@ -298,6 +301,96 @@ class TelegramSenderMixin:
                 )
             raise Exception(f"文件过大 ({file_size/1024/1024:.1f}MB) 且无法压缩")
 
+    def _compress_video_file(self, file_path: str, target_size: int = TG_VIDEO_COMPRESS_TARGET) -> Optional[str]:
+        """用 ffmpeg 把视频压到目标大小以内，返回临时文件路径；失败返回 None。
+
+        先按 CRF 28 压一次，还不够就提高 CRF 再试。调用方负责删除临时文件。
+        """
+        from brain.multimodal import _compress_video
+
+        for crf in (28, 34):
+            try:
+                data = _compress_video(file_path, target_size)
+            except Exception as e:
+                logger.warning(f"视频压缩失败 (crf={crf}) {file_path}: {e}")
+                return None
+            if len(data) <= target_size:
+                tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+                tmp.write(data)
+                tmp.close()
+                logger.info(
+                    f"视频压缩成功: {os.path.basename(file_path)} -> "
+                    f"{len(data)/1024/1024:.1f}MB (目标 {target_size/1024/1024:.0f}MB)"
+                )
+                return tmp.name
+        logger.warning(f"视频压缩后仍超过 {target_size/1024/1024:.0f}MB: {file_path}")
+        return None
+
+    async def _send_video_smart(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: str,
+        reply_kwargs: dict[str, object] | None = None,
+    ):
+        """
+        智能发送视频（Bot API 上传上限 50MB，超了会 BadRequest: File is too big）：
+        1. 50MB 以内 → 直接 send_video
+        2. 超限 → ffmpeg 压缩后 send_video
+        3. 压缩失败/压缩后仍超限 → 降级 send_document（文档上限同样 50MB，超了发压缩版）
+        """
+        reply_kwargs = reply_kwargs or {}
+        file_size = os.path.getsize(file_path)
+        await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+
+        if file_size <= TG_VIDEO_MAX_SIZE:
+            with open(file_path, 'rb') as f:
+                return await self.application.bot.send_video(
+                    chat_id=chat_id, video=f, caption=caption, **reply_kwargs
+                )
+
+        logger.info(f"[{chat_id}] 视频过大 ({file_size/1024/1024:.1f}MB)，尝试压缩: {file_path}")
+        compressed_path = self._compress_video_file(file_path)
+        try:
+            if compressed_path:
+                await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                with open(compressed_path, 'rb') as f:
+                    return await self.application.bot.send_video(
+                        chat_id=chat_id, video=f, caption=f"{caption} (已压缩)", **reply_kwargs
+                    )
+
+            # 压缩不出来：文件仍在 50MB 以内就发原文件当文档，否则无法发送
+            if file_size <= TG_DOCUMENT_MAX_SIZE:
+                logger.info(f"[{chat_id}] 视频压缩失败，降级为文档发送: {file_path}")
+                await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+                with open(file_path, 'rb') as f:
+                    return await self.application.bot.send_document(
+                        chat_id=chat_id, document=f, caption=caption, **reply_kwargs
+                    )
+            raise Exception(f"视频过大 ({file_size/1024/1024:.1f}MB) 且压缩失败")
+        finally:
+            if compressed_path:
+                try:
+                    os.unlink(compressed_path)
+                except OSError:
+                    pass
+
+    async def _download_url_to_temp(self, url: str) -> Optional[str]:
+        """把 URL 视频下载到临时文件；失败返回 None。"""
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=120) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+                tmp.write(resp.content)
+                tmp.close()
+                return tmp.name
+        except Exception as e:
+            logger.warning(f"视频 URL 下载失败，回退直接发送 URL: {url}: {e}")
+            return None
+
     def _classify_file(self, path: str) -> str:
         """根据扩展名判断文件类型"""
         # 移除 URL 参数以便正确判断扩展名 (如 image.jpg?v=1)
@@ -483,8 +576,22 @@ class TelegramSenderMixin:
                         await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
                         message = await self._send_with_retry(lambda: self.application.bot.send_animation(chat_id=chat_id, animation=file_path, caption=caption, **reply_kwargs))
                     elif media_type == 'video':
-                        await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-                        message = await self._send_with_retry(lambda: self.application.bot.send_video(chat_id=chat_id, video=file_path, caption=caption, **reply_kwargs))
+                        # URL 视频同样受 50MB 上传限制：先下载走本地智能路径，
+                        # 下载失败才退化为直接发 URL（小视频仍可成功）。
+                        local_video = await self._download_url_to_temp(file_path)
+                        if local_video:
+                            try:
+                                message = await self._send_with_retry(lambda: self._send_video_smart(
+                                    chat_id, local_video, caption, reply_kwargs=reply_kwargs
+                                ))
+                            finally:
+                                try:
+                                    os.unlink(local_video)
+                                except OSError:
+                                    pass
+                        else:
+                            await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                            message = await self._send_with_retry(lambda: self.application.bot.send_video(chat_id=chat_id, video=file_path, caption=caption, **reply_kwargs))
                     elif media_type in ('audio', 'voice'):
                         await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                         message = await self._send_with_retry(lambda: self.application.bot.send_audio(chat_id=chat_id, audio=file_path, caption=caption, **reply_kwargs))
@@ -501,11 +608,9 @@ class TelegramSenderMixin:
                                 chat_id=chat_id, animation=f, caption=caption, **reply_kwargs
                             ))
                     elif media_type == 'video':
-                        await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-                        with open(file_path, 'rb') as f:
-                            message = await self._send_with_retry(lambda: self.application.bot.send_video(
-                                chat_id=chat_id, video=f, caption=caption, **reply_kwargs
-                            ))
+                        message = await self._send_with_retry(lambda: self._send_video_smart(
+                            chat_id, file_path, caption, reply_kwargs=reply_kwargs
+                        ))
                     elif media_type == 'audio':
                         await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                         with open(file_path, 'rb') as f:

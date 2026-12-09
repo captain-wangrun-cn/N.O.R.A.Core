@@ -316,6 +316,7 @@ class NoraController(
                 generate_plan_callback=self._generate_daily_plan_via_llm,
                 send_proactive_callback=self._send_proactive_message,
                 daily_summary_callback=self._generate_daily_summary,
+                daily_backend_review_callback=self._review_daily_backend_needs,
                 resolve_delivery_callback=resolve_delivery_runtime_key,
                 private_presence_store=self.private_presence,
                 identity_resolver=self._identity_for_runtime_key,
