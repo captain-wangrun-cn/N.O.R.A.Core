@@ -6,6 +6,7 @@ import os
 from typing import Any, Dict
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from .message import (
@@ -325,6 +326,28 @@ class TelegramIncomingMixin:
         
         logger.info(f"[{chat_id}] 媒体组合并完成: {len(buf['photos'])} 个媒体 (group={media_group_id})")
 
+    async def _dispatch_oversize_video(self, update: Update, caption: str, size_bytes: int) -> None:
+        """超过 Bot API 下载上限的视频：不下载，只用占位文本把事件送进消息链路。
+
+        让模型至少知道"用户发了一个视频但太大我拿不到"，并能在回复里如实说明，
+        而不是整条消息静默丢失。
+        """
+        chat_id = str(update.effective_chat.id) if update.effective_chat else ""
+        size_text = f"{size_bytes/1024/1024:.0f}MB" if size_bytes else "超过 20MB"
+        text = f"[视频: 文件过大（{size_text}），超过 Telegram 机器人下载上限，内容无法读取]"
+        if caption:
+            text += f"\n{caption}"
+        reply_info = await self._extract_reply_info(update.message)
+        if reply_info:
+            text = f"[回复: {reply_info}]\n{text}"
+        text, mentioned_user_ids, mentioned_users = self._decorate_native_references(update, text)
+        full_context = await self._context_from_update_with_group(update, text)
+        if mentioned_user_ids:
+            full_context["mentioned_user_ids"] = mentioned_user_ids
+        if mentioned_users:
+            full_context["mentioned_users"] = mentioned_users
+        await self._dispatch_normalized_message(chat_id, text, full_context)
+
     async def _handle_video(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理视频消息（包括普通视频和圆形视频消息 video_note）"""
         if not await self._should_process_message(update):
@@ -351,7 +374,20 @@ class TelegramIncomingMixin:
             if ext:
                 file_ext = ext
 
-        file = await video.get_file()
+        # Bot API 的 getFile 对 >20MB 的文件直接报 400 File is too big（本地 Bot API server
+        # 也默认 20MB 下载上限）。提前判大小，避免异常飘到 Application 顶层导致整条消息丢失。
+        meta_size = getattr(video, "file_size", 0) or 0
+        try:
+            file = await video.get_file()
+        except BadRequest as e:
+            if "too big" in str(e).lower():
+                logger.warning(
+                    f"[{chat_id}] 收到超大视频（{meta_size/1024/1024:.1f}MB，超过 Bot API 下载上限），"
+                    "无法下载，已用占位符转入消息链路"
+                )
+                await self._dispatch_oversize_video(update, caption, meta_size)
+                return
+            raise
         abs_file_path = os.path.join(self._media_target_dir(update, "video"), f"video_{file_id}{file_ext}")
         await file.download_to_drive(abs_file_path)
         rel_file_path = os.path.relpath(abs_file_path, self.workspace_root).replace('\\', '/')
