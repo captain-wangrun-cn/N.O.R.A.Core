@@ -1,3 +1,10 @@
 {
-  "bot_token": "YOUR_TELEGRAM_BOT_TOKEN"
+  "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
+  "local_bot_api": {
+    "enabled": false,
+    "api_id": "YOUR_API_ID",
+    "api_hash": "YOUR_API_HASH",
+    "port": 8081,
+    "dir": ""
+  }
 }

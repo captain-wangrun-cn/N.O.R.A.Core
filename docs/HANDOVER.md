@@ -1,3 +1,17 @@
+## Telegram 自建 Bot API Server 解除媒体大小限制（2026-12-09）
+
+云端 Bot API 的 20MB `getFile` 下载上限与 50MB 上传上限均不可调，是 2026-12-09 两次「File is too big」的根因（历史 ≥20MB 视频全部失败）。通用解法：支持自建 `telegram-bot-api --local`，收发上限提到约 2000MB。
+
+- 新模块 `adapters/telegram/local_bot_api.py`：`parse_local_bot_api_config` 解析 `config.json` 的 `local_bot_api` 块（也支持顶层扁平 `api_id`/`api_hash`），填了 id+hash 默认启用；`LocalBotApiServer` 探测端口——已占用则复用不重复拉起，未占用且 `auto_start` 时用 `subprocess.Popen` 拉起 `--local` 服务并轮询就绪；`stop()` 只杀自己拉起的进程，复用别人的绝不误杀。
+- `adapters/telegram/main.py`：构造 `ApplicationBuilder` 时，本地服务可用则 `.base_url()/ .base_file_url()/ .local_mode(True)` 并置 `local_bot_api_enabled`；不可用记警告回退云端。`shutdown()` 停自建进程。PTB 21.0.1 原生支持这三项（`Bot.local_mode` 让发送接受 `file://`、`getFile` 返回服务器本地路径走 `shutil.copyfile`）。
+- `sender.py`：本地模式且文件 ≤2000MB 时 `_send_video_smart`/`_send_photo_smart` 直接发原文件，跳过压缩与文档降级。常量 `LOCAL_MODE_MAX_FILE_BYTES`。
+- 不填 id/hash 时行为与既有部署完全一致（云端 20MB/50MB + 占位兜底），无需改动。
+- 用户只需在 `config.json` 填 `api_id`/`api_hash`（https://my.telegram.org 申请），并确保 `telegram-bot-api` 在 `PATH`（或用 `local_bot_api_binary` 指定）。
+
+验证：新增 `tests/test_telegram_local_bot_api.py` 14 项 + Telegram 视频收发既有 11 项，共 **25 passed**。**未做真实本地服务联调、未部署**（需真实 api_id/api_hash 才能拉起服务）。
+
+---
+
 ## Telegram 视频 50MB 限制处理（2026-12-09）
 
 `send_video` 直传 Bot API，视频超过 50MB 即 `telegram.error.BadRequest: File is too big`；图片早有 `_send_photo_smart`，视频没有对应处理。新增 `_send_video_smart`（`adapters/telegram/sender.py`）：

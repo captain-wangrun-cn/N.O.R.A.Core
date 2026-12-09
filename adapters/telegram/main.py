@@ -29,6 +29,7 @@ from .commands import TelegramCommandsMixin
 from .constants import FILE_PATTERN, MEDIA_TYPES, TG_MSG_MAX_LENGTH
 from .group_context import TelegramGroupContextMixin
 from .incoming import TelegramIncomingMixin
+from .local_bot_api import LocalBotApiServer, build_bot_api_urls, parse_local_bot_api_config
 from .message import TelegramUserLabelCache
 from .reply import TelegramReplyMixin
 from .sender import TelegramSenderMixin
@@ -106,7 +107,26 @@ class TelegramAdapter(
             platforms=[("telegram", self.telegram_data_dir)],
         )
 
-        self.application = ApplicationBuilder().token(token).build()
+        # 自建 Bot API Server（--local）可选启用：填了 api_id/api_hash 且服务可用时，
+        # 收发上限从云端 20MB/50MB 提到约 2000MB。未填或不满足条件 -> 维持云端行为。
+        local_cfg = parse_local_bot_api_config(adapter_config)
+        if local_cfg.data_dir and not os.path.isabs(local_cfg.data_dir):
+            local_cfg.data_dir = os.path.join(self.telegram_data_dir, local_cfg.data_dir)
+        self._local_bot_api = LocalBotApiServer(local_cfg)
+        self.local_bot_api_enabled = False
+        builder = ApplicationBuilder().token(token)
+        if local_cfg.enabled and self._local_bot_api.ensure_running():
+            base_url, base_file_url = build_bot_api_urls(local_cfg)
+            builder = builder.base_url(base_url).base_file_url(base_file_url).local_mode(True)
+            self.local_bot_api_enabled = True
+            logger.info(
+                "[telegram] 启用本地 Bot API Server 模式（端口 %s，单文件上限约 2000MB）",
+                local_cfg.port,
+            )
+        elif local_cfg.enabled:
+            logger.warning("[telegram] 本地 Bot API Server 不可用，回退云端 Bot API（媒体上限 20MB/50MB）")
+
+        self.application = builder.build()
         self._aggregator: MessageAggregator | None = None
         self.message_history = MessageHistory()
         self._reply_contexts: Dict[str, Dict] = {}
@@ -288,6 +308,9 @@ class TelegramAdapter(
             await self.application.shutdown()
         except Exception as e:
             logger.error(f"[telegram] 关闭时出错: {e}")
+        local_api = getattr(self, "_local_bot_api", None)
+        if local_api is not None:
+            local_api.stop()
         await super().shutdown()
 
     async def health_check(self) -> Dict[str, Any]:

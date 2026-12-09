@@ -16,6 +16,7 @@ from adapters.message_controls import parse_message_controls, strip_message_cont
 
 from .constants import (
     COMPRESS_TARGET_SIZE,
+    LOCAL_MODE_MAX_FILE_BYTES,
     TG_DOCUMENT_MAX_SIZE,
     TG_MSG_MAX_LENGTH,
     TG_PHOTO_MAX_SIZE,
@@ -262,6 +263,13 @@ class TelegramSenderMixin:
         await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
         reply_kwargs = reply_kwargs or {}
 
+        # 本地 Bot API Server 模式下上传上限约 2000MB，无需压缩/降级
+        if getattr(self, "local_bot_api_enabled", False) and file_size <= LOCAL_MODE_MAX_FILE_BYTES:
+            with open(file_path, 'rb') as f:
+                return await self.application.bot.send_photo(
+                    chat_id=chat_id, photo=f, caption=caption, **reply_kwargs
+                )
+
         # Case 1: 小图直接发
         if file_size <= TG_PHOTO_MAX_SIZE:
             with open(file_path, 'rb') as f:
@@ -342,6 +350,13 @@ class TelegramSenderMixin:
         reply_kwargs = reply_kwargs or {}
         file_size = os.path.getsize(file_path)
         await self.application.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+
+        # 本地 Bot API Server 模式下上传上限约 2000MB，直接发原视频，不压缩/降级
+        if getattr(self, "local_bot_api_enabled", False) and file_size <= LOCAL_MODE_MAX_FILE_BYTES:
+            with open(file_path, 'rb') as f:
+                return await self.application.bot.send_video(
+                    chat_id=chat_id, video=f, caption=caption, **reply_kwargs
+                )
 
         if file_size <= TG_VIDEO_MAX_SIZE:
             with open(file_path, 'rb') as f:

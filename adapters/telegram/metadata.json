@@ -42,6 +42,9 @@
     "max_message_length": 4096,
     "photo_max_size_bytes": 10485760,
     "document_max_size_bytes": 52428800,
+    "local_bot_api_photo_max_size_bytes": 2097152000,
+    "local_bot_api_document_max_size_bytes": 2097152000,
+    "local_bot_api_download_max_size_bytes": 2097152000,
     "member_list": "Telegram Bot API cannot enumerate all regular members.",
     "set_chat_member_tag": "Requires Bot API 9.5 and can_manage_tags administrator right."
   }

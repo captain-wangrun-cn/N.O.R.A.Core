@@ -374,8 +374,9 @@ class TelegramIncomingMixin:
             if ext:
                 file_ext = ext
 
-        # Bot API 的 getFile 对 >20MB 的文件直接报 400 File is too big（本地 Bot API server
-        # 也默认 20MB 下载上限）。提前判大小，避免异常飘到 Application 顶层导致整条消息丢失。
+        # 云端 Bot API 的 getFile 对 >20MB 的文件直接报 400 File is too big。
+        # 自建 --local Bot API Server 时上限约 2000MB，不会触发此分支。
+        # 这里提前判大小，避免异常飘到 Application 顶层导致整条消息丢失。
         meta_size = getattr(video, "file_size", 0) or 0
         try:
             file = await video.get_file()

@@ -9,6 +9,8 @@ TG_DOCUMENT_MAX_SIZE = 50 * 1024 * 1024     # 50MB for documents
 COMPRESS_TARGET_SIZE = 9 * 1024 * 1024       # Compress target: 9MB (safety margin)
 TG_VIDEO_COMPRESS_TARGET = 45 * 1024 * 1024  # 视频压缩目标：45MB（留出 multipart 开销余量）
 TG_MSG_MAX_LENGTH = 4096                     # Telegram message text limit
+# 自建 Bot API Server（--local）模式下单文件上限约 2000MB
+LOCAL_MODE_MAX_FILE_BYTES = 2000 * 1024 * 1024
 HISTORICAL_REPLY_IMAGE_DIRECT_MARKER = "[NORA_HISTORICAL_REPLY_IMAGE_DIRECT]"
 
 # 文件扩展名 -> 媒体类型映射
